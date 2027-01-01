@@ -13,8 +13,13 @@ A native Nuke gizmo that generates images and video through your own Magnific lo
 > Microsoft Store / Homebrew one, so **Tkinter** (the installer window) is included.
 > On macOS run `python3 install.py`; the `.bat` file is Windows-only.
 
-1. Copy the whole `NukeAINode` folder somewhere on your machine.
-2. Run the installer with any Python:
+1. Get the repository: **Code → Download ZIP** on GitHub and unpack it, or
+   ```
+   git clone https://github.com/mintesch-VFX/GenAI-for-Nuke.git
+   ```
+   The folder can sit anywhere and its name does not matter.
+2. Open a terminal in that folder and run the installer with any Python (on Windows you can
+   double-click `install.bat` instead):
    ```
    python install.py
    ```
@@ -44,7 +49,7 @@ No API keys, no other accounts. Credits of your own Magnific account are used �
 person needs their own login, do not share one.
 
 Everything below is **optional**: your own API keys for the few models that exist only in the
-*API* interface (Wan 2.7 Video Edit, Alpha Gen, Upscale). Enter them in the installer or in the
+*API* interface (Wan 2.7 Video Edit, Video Depth via fal, Alpha Gen, Upscale). Enter them in the installer or in the
 setup window. **Only models whose key you entered (or that the Magnific login covers) appear in
 the Model dropdown.**
 
@@ -53,13 +58,14 @@ the Model dropdown.**
 | Key | Needed for | Get it at |
 |-----|------------|-----------|
 | `MAGNIFIC_API_KEY` | Wan 2.7 Video Edit | magnific.com → account → **API** |
-| `FAL_KEY` | **file uploads** for Wan 2.7 Video Edit | fal.ai → **Keys** (format `id:secret`) |
+| `FAL_KEY` | Video Depth via fal, and the **file uploads** for Wan 2.7 Video Edit | fal.ai → **Keys** (format `id:secret`) |
 | `LTX_API_KEY` | Alpha Gen, Upscale (LTX) | console.ltx.io (LTX **Developer Console**, separate from LTX Studio; buy credits first, min. USD 5) |
 | `OPENAI_API_KEY` | none at the moment | platform.openai.com → **API keys** |
 | `GOOGLE_API_KEY` | none at the moment | aistudio.google.com → **Get API key** |
 
-> **Note:** `FAL_KEY` uploads your input video to a public URL for Wan 2.7 Video Edit (the
-> Magnific API only takes URLs). The *MCP* interface uploads through Magnific itself and never
+> **Note:** With `FAL_KEY` your input video is uploaded to a public fal URL, for Wan 2.7 Video Edit
+> (the Magnific API only takes URLs) and for Video Depth via fal. Check that this is allowed before
+> using client footage. The *MCP* interface uploads through Magnific itself and never
 > needs it. The installer adds the `fal-client`
 > package only if you enter a fal key.
 
@@ -103,6 +109,7 @@ Leaving both installer path fields empty keeps option 3 (fully automatic).
 | Model | Provider | Type | Notes |
 |-------|----------|------|-------|
 | Wan 2.7 Video Edit | Magnific API | video -> video | **API interface**, needs `MAGNIFIC_API_KEY` + `FAL_KEY` |
+| Video Depth | fal | video -> depth | **API interface**, needs `FAL_KEY`. `in1` = video over the selected frame range (max 2400 frames, sent at max 1080p). Same modes as the MCP version below plus Magma. About USD 0.04 per second of footage |
 | Alpha Gen | LTX | video -> matte | `in1` = video over the selected frame range (max 3072 frames, up to 3840x2160). Optional `in2` = rough mask in its **alpha** (Roto), white = object to cut out, taken at the current frame (Alpha Gen V2 keyframe); without it the main subject is picked automatically. Result = grayscale matte as sequence; the ProRes 4444 cutout `.mov` (alpha) is saved next to it in `GenAI/DOWNLOAD`. USD 0.10 / 0.25 / 1.00 per input second (short side up to 1080 / 1440 / 2160) |
 | Upscale | LTX | video -> video | `in1` = video; mode = target 1080p / 4K / 8K (USD 0.08 / 0.30 / 1.20 per input second; max ~80 s / 20 s / 8 s) |
 | Generate Only | local | export | no API call: writes in1..in4 into one new folder `GenAI/UPLOAD/<date_time>_<node name>/` — mode **Video** = `in1.mp4` over the selected frame range (comp fps) plus `in2..in4.png` from the current frame (in1 is always the video), mode **Still frame** = `in1.png..` from the current frame (the single frames are deleted after encoding) |
@@ -110,9 +117,9 @@ Leaving both installer path fields empty keeps option 3 (fully automatic).
 ### Interface: API or MCP
 
 The **MCP / API** dropdown right next to *Model* switches the *Model* list between
-**MCP** (Magnific's MCP server, the default) and **API**. The API list holds only what MCP does not
-offer: **Wan 2.7 Video Edit** (Magnific API key), **Alpha Gen** and **Upscale** (LTX key); "Generate
-Only" is in both lists. All other models (Seedance, Kling, Gemini Omni, MiniMax, HappyWan, Muse, GPT, Nano Banana,
+**MCP** (Magnific's MCP server, the default) and **API**. The API list holds what MCP does not
+offer: **Wan 2.7 Video Edit** (Magnific API key + fal key), **Alpha Gen** and **Upscale** (LTX key). It also has
+**Video Depth** through fal (fal key) as an alternative to the MCP version. "Generate Only" is in both lists. All other models (Seedance, Kling, Gemini Omni, MiniMax, HappyWan, Muse, GPT, Nano Banana,
 Seedream) are MCP-only; nodes that still carry an old API entry of one of them switch to the MCP
 model automatically when the script opens.
 
@@ -141,18 +148,19 @@ video and a note. No Display-transform is applied to it.
   parameters and history are kept).
 
 The rights flag (🟢/🟡/🔴) and an estimated cost show for each model. Red-flagged
-models (e.g. Kling) ask for confirmation before generating.
+models ask for confirmation before generating; no model in the current list is red.
 
 ---
 
-## 5. Video helper Python (cv2 + fal-client)
+## 5. Video helper Python
 
-Video models need a Python (not Nuke's) that has **`opencv-python`**,
-**`fal-client`** and **`imageio-ffmpeg`** installed — used to transcode results to
-frames and to encode/upload guide/reference videos (imageio-ffmpeg provides an
-h264 encoder that video models like Kling require):
+Video models need a Python (not Nuke's) that has **`opencv-python`**
+and **`imageio-ffmpeg`** installed — used to transcode results to frames and to encode
+guide/reference videos (imageio-ffmpeg provides an h264 encoder that video models like
+Kling require). **`fal-client`** is only needed if you use a fal key:
 ```
-pip install opencv-python fal-client imageio-ffmpeg
+pip install opencv-python imageio-ffmpeg
+pip install fal-client      # only with a fal key
 ```
 The node auto-detects it (via `PATH`, common install paths, or the env var
 `GENAI_CV2_PYTHON` pointing at such a `python.exe`). Image-only use does not
@@ -167,7 +175,8 @@ nothing. The frames for Nuke are written as 16-bit PNG (ffmpeg from `imageio-ffm
 
 ## 6. Usage
 
-1. **GenAI Setup…** → enter keys (first time only).
+1. Log in with your Magnific account in the setup window (first time only, see section 1).
+   The **Setup** button on the node opens it again.
 2. Save your `.nk` in the shot's `NK/` folder (for automatic output paths).
 3. **Nodes → GenAI**, pick a model, connect inputs to `in1…in4` (the *Inputs* hint
    shows their role per model), write a prompt (`@ref1…@ref4` refer to the inputs;
