@@ -141,8 +141,8 @@ video and a note. No Display-transform is applied to it.
 * **Login:** the setup window (opens by itself on first use) > Anmelden — confirm the code once in the browser
   (OAuth, no API key). The session lasts ~30 days and renews itself while you use it
   (`~/.nuke/GenAI_mcp.json`). Without login the MCP list only shows "Generate Only".
-* **Credits:** MCP bills the **personal Magnific account you log in with**, not the Enterprise API
-  key (and "Unlimited" does not apply). Check the studio agreement before using it on jobs.
+* **Credits:** MCP bills the **personal Magnific account you log in with**, not your Magnific
+  API key (and "Unlimited" does not apply). Check the terms of your account before using it on jobs.
 * Local files are uploaded to Magnific as hidden creations; guide videos are encoded locally.
 * Nodes from older scripts are upgraded automatically when the script is opened (prompt, mode,
   parameters and history are kept).
@@ -179,8 +179,7 @@ nothing. The frames for Nuke are written as 16-bit PNG (ffmpeg from `imageio-ffm
    The **Setup** button on the node opens it again.
 2. Save your `.nk` in the shot's `NK/` folder (for automatic output paths).
 3. **Nodes → GenAI**, pick a model, connect inputs to `in1…in4` (the *Inputs* hint
-   shows their role per model), write a prompt (`@ref1…@ref4` refer to the inputs;
-   **Expand editor** opens a large prompt window).
+   shows their role per model), write a prompt (`@ref1…@ref4` refer to the inputs).
    For modes that render `in1` as video, **Frame Range** picks which frames: *Input* (range of the
    connected input), *Global* (Project Settings, default) or *Custom* (first/last frame). The clip is
    always whole seconds: the end is rounded up with further frames of `in1`, or the last frame is held;
