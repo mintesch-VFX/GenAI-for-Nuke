@@ -1569,7 +1569,7 @@
       "backend": "magnific",
       "endpoint": "video-edit/wan-2-7",
       "requires_input": true,
-      "legal": "green",
+      "legal": "yellow",
       "legal_note": "Runs through your own Magnific API key. The terms of your Magnific account apply.",
       "eta_sec": 240,
       "output_ext": "mp4",
