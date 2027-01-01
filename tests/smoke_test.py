@@ -29,8 +29,31 @@ with open(os.path.join(ROOT, "GenAI", "manifest.json"), encoding="utf-8") as fh:
     manifest = json.load(fh)
 models = manifest["models"]
 check("manifest lädt, >=1 Modell", len(models) >= 1)
-check("MVP-Modell ist nano_banana_2", models[0]["id"] == "nano_banana_2")
-check("Modell hat endpoint", bool(models[0].get("endpoint")))
+def _iface(m):
+    b = m.get("backend")
+    return "MCP" if b == "magnific_mcp" else ("local" if b == "local" else "API")
+
+
+_pairs = [(_iface(m), m["label"]) for m in models]
+check("Labels sind je Interface eindeutig", len(_pairs) == len(set(_pairs)))
+check("API-Liste = nur was MCP nicht hat (plus Video Depth via fal)",
+      sorted(l for i, l in _pairs if i == "API") == ["Alpha Gen", "Upscale", "Video Depth", "Wan 2.7 Video Edit"])
+check("Jedes Modell hat einen endpoint (oder Provider/Export)",
+      all(m.get("endpoint") or m.get("providers") or m.get("local_export") or m.get("modes") for m in models))
+
+check("Modify ist Default bei jedem Modell, das ihn hat",
+      all(m.get("default_mode") == "Modify" for m in models
+          if any(x["label"] == "Modify" for x in m.get("modes") or [])))
+_all_labels = [l for m in models for l in [m["label"]] + (m.get("legacy_labels") or [])]
+check("Kling 4.0 / 4.0 Flash fuehren auf Kling 4.5",
+      all([m["label"] for m in models if l in (m.get("legacy_labels") or [])] == ["Kling 4.5"]
+          for l in ("Kling 4.0", "Kling 4.0 Flash")))
+check("Alte Versionen sind raus und fuehren auf das Top-Modell",
+      all([m["label"] for m in models if l == m["label"] or l in (m.get("legacy_labels") or [])] == [new]
+          for l, new in (("Kling 3.0", "Kling 4.5"), ("Seedream 5 Pro", "Seedream 5.5"))))
+check("Seedance 2.5 und 2.0 bleiben beide", {"Seedance 2.5", "Seedance 2.0"} <= {m["label"] for m in models})
+check("Kein Label doppelt vergeben (auch legacy)",
+      all(_all_labels.count(l) == 1 for l in _all_labels if l != "Video Depth"))
 
 print("== prompt-@ref-Parsing ==")
 check("@ref1/@ref3 -> [0, 2]", prompt.find_refs("a @ref1 b @ref3") == [0, 2])

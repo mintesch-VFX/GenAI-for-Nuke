@@ -10,7 +10,8 @@ Ablauf:
             -> Tool aufrufen (video_generate | video_modify | video_depth_map | images_generate)
             -> Creation-ID
   poll   -> creations_wait (Long-Poll) -> Status / Ergebnis-URL
-  download -> Standard (HTTP-GET der signierten URL)
+  download -> Standard (HTTP-GET der signierten URL). Videos: gibt es ein Original-Master
+              (ProRes/HEVC, wenn die normale URL nur eine H.264-Vorschau ist), wird das geladen.
 
 Das Manifest bestimmt pro Modell/Mode: "mcp_tool", "mcp_slug" (Modell-Slug) und in der
 input_map je Eingang eine "role": start | end | reference (+ "type": image|video) | source.
@@ -49,6 +50,7 @@ class MagnificMcpBackend(Backend):
 
     def __init__(self):
         self._uploads = {}   # lokaler Pfad -> Creation-ID (gleicher Upload nur einmal)
+        self._raw_dropped = set()   # Jobs, bei denen der Server rawDepth nicht annahm
 
     # ---- oeffentliche Schnittstelle ---------------------------------------------
 
@@ -100,12 +102,33 @@ class MagnificMcpBackend(Backend):
                 rtype = input_map[idx].get("type", "image")
                 args.setdefault("references", []).append({"type": rtype, spec["ref_key"]: ident})
 
-        result = client.call(tool, args)
+        dropped_raw = False
+        try:
+            result = client.call(tool, args)
+        except Exception as exc:
+            # Float-Depth (rawDepth) kennt nicht jeder Server-Stand: dann ohne rawDepth erneut,
+            # der Aufrufer faellt auf das 8-Bit-Video zurueck (raw_depth_url() liefert "").
+            msg = str(exc).lower()
+            if not (args.get("rawDepth") and any(k in msg for k in (
+                    "rawdepth", "unrecognized", "unknown", "additional propert", "invalid"))):
+                raise
+            args.pop("rawDepth")
+            dropped_raw = True
+            result = client.call(tool, args)
         ids = _find_identifiers(result)
         if not ids:
             raise BackendError(format_error(
                 "no creation id in the answer", _PROVIDER, json.dumps(result)[:300]))
+        if dropped_raw:
+            self._raw_dropped.add(ids[0])
         return ids[0]
+
+    def raw_depth_url(self, job_id):
+        """Link auf die Float-Depth-.npz eines fertigen Depth-Clips ("" = (noch) nicht da)."""
+        if job_id in self._raw_dropped:
+            return ""
+        data = mcp_client.get_client().call("creations_get", {"creationIdentifier": job_id})
+        return _find_npz_url(data)
 
     def poll(self, job_id):
         client = mcp_client.get_client()
@@ -120,7 +143,7 @@ class MagnificMcpBackend(Backend):
             if not url:
                 raise BackendError(format_error(
                     "completed but no result URL", _PROVIDER, json.dumps(entry)[:300]))
-            return Status(DONE, progress=1.0, result_url=url)
+            return Status(DONE, progress=1.0, result_url=_master_url(client, job_id, url))
         if status in _FAILED:
             reason = (entry.get("error") or entry.get("message") or entry.get("reason")
                       or res.get("error") or res.get("message"))
@@ -216,6 +239,42 @@ def _find_identifiers(obj):
         if f not in out:
             out.append(f)
     return out
+
+
+def _master_url(client, job_id, url):
+    """Link auf das Original-Master eines Videos, wenn die normale URL nur eine Vorschau davon
+    ist; sonst (kein Master, Bild, Fehler) die normale URL unveraendert."""
+    if os.path.splitext(url.split("?")[0])[1].lower() not in (".mp4", ".mov", ".webm", ".m4v"):
+        return url
+    try:
+        data = client.call("creations_register_download", {
+            "creationIdentifiers": [job_id], "video_master": True})
+        for item in data.get("originals") or []:
+            master = item.get("url") if isinstance(item, dict) else None
+            if (item.get("identifier") in (None, job_id) and str(master).startswith("https://")
+                    and os.path.splitext(master.split("?")[0])[1].lower() in (".mov", ".mp4")):
+                return master
+    except Exception:
+        pass        # das fertige Ergebnis nie am Master scheitern lassen
+    return url
+
+
+def _find_npz_url(obj):
+    """https-Link unter dem Schluessel "npz" (creations_get: otherFormats.npz), sonst ""."""
+    if isinstance(obj, dict):
+        v = obj.get("npz")
+        if isinstance(v, str) and v.startswith("https://"):
+            return v
+        for x in obj.values():
+            u = _find_npz_url(x)
+            if u:
+                return u
+    elif isinstance(obj, list):
+        for x in obj:
+            u = _find_npz_url(x)
+            if u:
+                return u
+    return ""
 
 
 def _first_url(res):

@@ -263,6 +263,7 @@ def _reformat_to_format(src, target):
 
 def render_inputs(node, in_dir, video_indices=(), video_range=None, max_pixels=None,
                   input_format=None, video_max_pixels=None, plain_names=False, still_dir=None,
+                  mask_indices=(),
                   video_max_long=None, video_max_short=None):
     """
     Rendert die angeschlossenen Eingänge (Viewer-Look eingebacken) nach in_dir.
@@ -319,7 +320,14 @@ def render_inputs(node, in_dir, video_indices=(), video_range=None, max_pixels=N
             rf = _fit_pixels(src, effective_max_pixels)
         if rf is not None:
             head = rf
-        ocd = make_ocio_display(head, invert=False)
+        if i in mask_indices:
+            # Masken (z. B. Alpha Gen V2): Alpha-Kanal (Roto/Matte) nach RGB, ohne Display-
+            # Transform -- weiss = Objekt, schwarz = Rest, Werte 1:1.
+            ocd = nuke.nodes.Expression(inputs=[head])
+            for _k in ("expr0", "expr1", "expr2"):
+                ocd[_k].setValue("a")
+        else:
+            ocd = make_ocio_display(head, invert=False)
         # Eingänge OHNE Alpha rausschreiben (nur RGB). Ein mitgeschriebener Alpha-Kanal
         # (z. B. Matte/Roto/Premult aus dem Comp) führte dazu, dass die API ein teils
         # transparentes Bild bekam und die Modelle abweichende Ergebnisse lieferten

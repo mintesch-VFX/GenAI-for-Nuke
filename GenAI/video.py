@@ -189,7 +189,7 @@ def mp4_to_sequence(mp4_path, seq_dir, target_fps=None):
     zeitrichtig umgetaktet, sodass der Clip in Echtzeit statt zu schnell/langsam laeuft.
     Wirft RuntimeError mit klarer Anleitung, wenn kein cv2-Python gefunden wird.
     """
-    py = find_cv2_python()
+    py = find_cv2_python(("cv2", "imageio_ffmpeg")) or find_cv2_python()   # ffmpeg = 16 Bit
     if not py:
         raise RuntimeError(
             "No Python with OpenCV (cv2) found for video transcode. Install it "
@@ -200,12 +200,14 @@ def mp4_to_sequence(mp4_path, seq_dir, target_fps=None):
     cmd = [py, script, mp4_path, seq_dir]
     if target_fps:
         cmd.append(str(target_fps))
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     lines = [l for l in (res.stdout or "").strip().splitlines() if l.strip().startswith("{")]
     info = json.loads(lines[-1]) if lines else {}
     if res.returncode != 0 or info.get("error"):
         detail = info.get("error") or _tail_error(res.stderr or res.stdout)
         raise RuntimeError("Video transcode failed: " + str(detail))
+    if info.get("bits") == 8:
+        print("GenAI: frames written with 8 bit only -- " + _tail_error(res.stderr))
 
     pattern = os.path.join(seq_dir, "frame.####.png").replace("\\", "/")
     fps = float(info.get("fps", 24.0))

@@ -37,6 +37,16 @@ API_BASE = "https://api.ltx.io"
 _PROVIDER = "LTX"
 
 
+def _data_uri(path):
+    """Kleine Bilddatei (Maske) als base64-Data-URI (LTX: max. 7 MB)."""
+    import base64
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if len(raw) > 7 * 1024 * 1024:
+        raise BackendError(format_error("mask image too big (max 7 MB)", _PROVIDER))
+    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+
 class LtxBackend(Backend):
     name = "ltx"
 
@@ -49,8 +59,18 @@ class LtxBackend(Backend):
         key = config.get_key("LTX_API_KEY", required=True)
         if not inputs:
             raise BackendError(format_error("connect a video to in1", _PROVIDER))
-        src = inputs[sorted(inputs.keys())[0]]
+        input_map = model_cfg.get("input_map") or []
+        masks = [i for i in inputs if i < len(input_map) and (input_map[i] or {}).get("role") == "mask"]
+        videos = [i for i in sorted(inputs.keys()) if i not in masks]
+        if not videos:
+            raise BackendError(format_error("connect a video to in1", _PROVIDER))
+        src = inputs[videos[0]]
         body = {"video_uri": self._to_uri(src, key)}
+        if masks:
+            # Alpha Gen V2: grobe Maske (weiss = Objekt) als Keyframe -> waehlt das Motiv.
+            t = float((params or {}).get("mask_time") or 0.0)
+            body["keyframes"] = [{"image_uri": _data_uri(inputs[i]), "time": round(t, 3)}
+                                 for i in masks[:1]]
         for ui_key, field in (model_cfg.get("api_params") or {}).items():
             val = (params or {}).get(ui_key)
             if val not in (None, ""):

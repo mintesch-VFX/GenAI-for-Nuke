@@ -19,7 +19,7 @@ import traceback
 
 import nuke
 
-from . import config, render, video
+from . import config, depth_raw, render, video
 from . import prompt as prompt_mod
 from .backends import get_backend
 from .backends.base import DONE, ERROR
@@ -37,6 +37,11 @@ LEGAL_TEXT = {
     "yellow": "\U0001F7E1 only with proper contract",
     "red": "\U0001F534 not approved",
 }
+
+
+# Frame-Range-Dropdown fuer das Eingangs-Video (Reihenfolge wie im Dropdown).
+FRAME_RANGES = ["Input", "Global", "Custom"]
+_RANGE_KNOBS = ["frame_range", "range_first", "range_last"]
 
 
 # ---- Manifest ------------------------------------------------------------------
@@ -146,7 +151,7 @@ def _default_interface():
     """Interface fuer neue Nodes: MCP -- ausser jemand nutzt nur API-Keys und ist nicht bei Magnific eingeloggt."""
     if config.has_backend_key(config.MCP_BACKEND):
         return "MCP"
-    return "API" if config.has_any_api_key() else "MCP"
+    return "API" if _has_real_models("API") else "MCP"
 
 
 def _node_interface(node):
@@ -251,6 +256,27 @@ def _add_ui_knobs(group, labels, iface="API", add_tab=True):
     mode_hint.setTooltip("What the connected inputs in1..in4 mean for the current model/mode.")
     group.addKnob(mode_hint)
 
+    # Frame-Range des Eingangs-Videos: nur sichtbar, wenn der Mode ein Video aus in1 rendert
+    # (siehe _update_frame_range); die beiden Zahlenfelder nur bei "Custom".
+    range_knob = nuke.Enumeration_Knob("frame_range", "Frame Range", FRAME_RANGES)
+    range_knob.setTooltip(
+        "Frames of in1 to render as video.\n"
+        "Input = frame range of the connected input, Global = Project Settings, "
+        "Custom = type first and last frame.")
+    group.addKnob(range_knob)
+    try:
+        range_knob.setValue("Global")
+    except Exception:
+        pass
+    first_knob = nuke.Int_Knob("range_first", "from")
+    first_knob.setTooltip("First frame (Custom).")
+    first_knob.clearFlag(nuke.STARTLINE)  # gleiche Zeile wie Frame Range
+    group.addKnob(first_knob)
+    last_knob = nuke.Int_Knob("range_last", "to")
+    last_knob.setTooltip("Last frame (Custom).")
+    last_knob.clearFlag(nuke.STARTLINE)
+    group.addKnob(last_knob)
+
     group.addKnob(nuke.Text_Knob("div_prompt", ""))  # Trennlinie
 
     prompt_knob = nuke.Multiline_Eval_String_Knob("prompt", "Prompt", "")
@@ -265,6 +291,7 @@ def _add_ui_knobs(group, labels, iface="API", add_tab=True):
     group.addKnob(aspect_knob)
 
     res_knob = nuke.Enumeration_Knob("resolution", "Resolution", ["1080p"])
+    res_knob.clearFlag(nuke.STARTLINE)  # gleiche Zeile wie Aspect Ratio
     group.addKnob(res_knob)
 
     dur_knob = nuke.Enumeration_Knob("duration", "Duration (s)", [" "])
@@ -302,11 +329,19 @@ def _add_ui_knobs(group, labels, iface="API", add_tab=True):
     )
     group.addKnob(provider_knob)
 
+    setup_btn = nuke.PyScript_Knob(
+        "setup", "  Setup  ",
+        "import GenAI.setup_panel as S; S.show_setup()",
+    )
+    setup_btn.setTooltip("Open the GenAI setup window (Magnific login, optional API keys, output folder).")
+    setup_btn.clearFlag(nuke.STARTLINE)  # gleiche Zeile wie Provider
+    group.addKnob(setup_btn)
+
     btn = nuke.PyScript_Knob(
         "generate", "  Generate  ",
         "import GenAI.nuke_node as N; N.generate(nuke.thisNode())",
     )
-    btn.clearFlag(nuke.STARTLINE)  # gleiche Zeile wie Provider
+    btn.clearFlag(nuke.STARTLINE)  # gleiche Zeile wie Provider und Setup
     group.addKnob(btn)
 
     group.addKnob(nuke.Text_Knob("status", "Status", "ready"))
@@ -487,6 +522,16 @@ def _apply_model(node, model, prefer_provider=None):
     return _apply_effective(node, model)
 
 
+def _current_mode_label(model, label):
+    """Frueheren Mode-Namen (mode["legacy_labels"], z. B. "Start frame" von Kling 4.0 Flash) auf den
+    heutigen Namen im Modell abbilden; unbekannte Namen bleiben unveraendert."""
+    label = (label or "").strip()
+    modes = model.get("modes") or []
+    if label in [m["label"] for m in modes]:
+        return label
+    return next((m["label"] for m in modes if label in m.get("legacy_labels", [])), label)
+
+
 def _apply_model_params(node, model, keep_mode=False):
     """
     Mode-Dropdown + Parameter-Knobs aufs Modell einstellen (beim Modellwechsel).
@@ -500,7 +545,7 @@ def _apply_model_params(node, model, keep_mode=False):
         if len(modes) > 1:
             try:
                 labels = [m["label"] for m in modes]
-                previous = (mode_knob.value() or "").strip() if keep_mode else None
+                previous = _current_mode_label(model, mode_knob.value()) if keep_mode else None
                 mode_knob.setValues(labels)
                 mode_knob.setValue(previous if previous in labels
                                    else model.get("default_mode", modes[0]["label"]))
@@ -520,6 +565,7 @@ def _apply_mode_params(node, model):
     auch beim Mode-Wechsel aufrufbar, ohne den Mode zurückzusetzen.
     """
     _update_mode_hint(node, model)
+    _update_frame_range(node, model)
     specs = [
         ("aspect_ratio", "aspect_ratios", "default_aspect_ratio"),
         ("resolution", "resolutions", "default_resolution"),
@@ -537,8 +583,8 @@ def _apply_mode_params(node, model):
                 knob.setValues([_res_label(v) for v in values] if is_res else list(values))
                 default = _mode_get(model, node, default_key, values[0])
                 if knob_name == "duration":
-                    # Standard = so lang wie der Shot (Frame-Range/fps), gerundet.
-                    picked = _pick_duration(values, _shot_seconds())
+                    # Standard = so lang wie die gewaehlte Frame-Range (bzw. der Shot), gerundet.
+                    picked = _pick_duration(values, _default_seconds(node, model))
                     if picked is not None:
                         default = picked
                 knob.setValue(_res_label(default) if is_res else default)
@@ -548,6 +594,104 @@ def _apply_mode_params(node, model):
         else:
             knob.setVisible(False)
     _update_cost(node, model)
+
+
+def _uses_video_input(model, node):
+    """True, wenn der aktuelle Mode ein Video aus einem Eingang rendert (Guide-Video oder
+    "Generate Only" im Mode Video) -- nur dann gibt es eine Frame-Range zu waehlen."""
+    if model.get("local_export"):
+        return (_current_mode(model, node) or {}).get("export") == "video"
+    return any(m and m.get("video") for m in (_mode_get(model, node, "input_map") or []))
+
+
+def _update_frame_range(node, model):
+    """Frame-Range-Dropdown nur bei Video-Eingang zeigen, die Zahlenfelder nur bei Custom."""
+    rk, fk, lk = node.knob("frame_range"), node.knob("range_first"), node.knob("range_last")
+    if rk is None or fk is None or lk is None:
+        return
+    on = _uses_video_input(model, node)
+    custom = on and rk.value() == "Custom"
+    if custom and int(fk.value()) == 0 and int(lk.value()) == 0:
+        first, last = _global_range()       # noch nie ausgefuellt -> Projekt-Range als Startwert
+        fk.setValue(first)
+        lk.setValue(last)
+    rk.setVisible(on)
+    fk.setVisible(custom)
+    lk.setVisible(custom)
+
+
+def _frame_range_changed(node, model):
+    """Range geaendert: Felder ein-/ausblenden, Duration-Vorschlag und Kosten nachziehen."""
+    _update_frame_range(node, model)
+    dk = node.knob("duration")
+    if dk is not None and dk.visible():
+        picked = _pick_duration(_mode_get(model, node, "durations") or [], _default_seconds(node, model))
+        if picked is not None:
+            dk.setValue(picked)
+    _update_cost(node, model)
+
+
+def _global_range():
+    """(first, last) aus den Project Settings."""
+    r = nuke.root()
+    return int(r["first_frame"].value()), int(r["last_frame"].value())
+
+
+def _whole_fps():
+    """Bilder pro voller Sekunde in der Comp (23.976 -> 24, 29.97 -> 30)."""
+    return max(1, int(round(float(nuke.root()["fps"].value()) or 24.0)))
+
+
+def _chosen_range(node):
+    """(first, last) genau wie im Frame-Range-Dropdown gewaehlt, noch ohne Rundung."""
+    rk = node.knob("frame_range")
+    choice = rk.value() if rk is not None else "Global"
+    if choice == "Input" and node.input(0) is not None:      # das Video ist immer in1
+        src = node.input(0)
+        return int(src.firstFrame()), int(src.lastFrame())
+    if choice == "Custom":
+        a, b = int(node["range_first"].value()), int(node["range_last"].value())
+        return min(a, b), max(a, b)
+    return _global_range()
+
+
+def _video_range(node):
+    """
+    Gewaehlte Range, am Ende auf volle Sekunden AUFgerundet (es geht kein Bild verloren; bei
+    24 fps immer ein Vielfaches von 24). Das Ende kann hinter dem Material liegen -- was
+    davon wirklich gerendert und was als Standbild gehalten wird, sagt _split_range.
+    """
+    first, last = _chosen_range(node)
+    fps = _whole_fps()
+    secs = max(1, -(-(last - first + 1) // fps))
+    return first, first + secs * fps - 1
+
+
+def _split_range(node, video_range):
+    """
+    ((first, last), pad_secs): Bilder, die wirklich gerendert werden. Fuer die aufgerundeten
+    Bilder wird echtes Material von in1 genommen, soweit vorhanden; fehlt es, haelt der
+    Encoder das letzte Bild bis pad_secs (volle Sekunden), sonst ist pad_secs None.
+    """
+    first, end = video_range
+    last = _chosen_range(node)[1]
+    src = node.input(0)
+    if src is not None:
+        last = max(last, int(src.lastFrame()))
+    if last >= end:
+        return (first, end), None
+    return (first, last), (end - first + 1) // _whole_fps()
+
+
+def _default_seconds(node, model):
+    """Laenge fuer den Duration-Vorschlag: gewaehlte Range bei Video-Eingang, sonst der Shot."""
+    if _uses_video_input(model, node):
+        try:
+            first, end = _video_range(node)
+            return (end - first + 1) / float(_whole_fps())
+        except Exception:
+            pass
+    return _shot_seconds()
 
 
 def _shot_seconds():
@@ -670,8 +814,7 @@ def _estimate_cost(model, node):
 def _estimate_ltx(cost, node):
     """LTX: Preis pro Sekunde Input-Video (Alpha Gen nach kurzer Seite gestaffelt)."""
     try:
-        r = nuke.root()
-        secs = (int(r["last_frame"].value()) - int(r["first_frame"].value()) + 1) / (float(r["fps"].value()) or 24.0)
+        secs = _default_seconds(node, _effective_model(_node_model(node), node))
         if cost.get("kind") == "alpha":
             src = node.input(0)
             if src is None:
@@ -736,7 +879,7 @@ def _clamp_video_range_or_abort(node, model_label, vfirst, natural_vlast, fps, m
     if natural_secs < min_sec - 0.001:
         _set_status(node, (
             "Reference video too short: only {have:.2f}s available in the "
-            "comp/shot frame range, but {label} needs at least {need}s. "
+            "selected frame range, but {label} needs at least {need}s. "
             "Extend the frame range or connect longer footage.".format(
                 have=natural_secs, need=min_sec, label=model_label)
         ))
@@ -784,7 +927,7 @@ def _export_inputs(node, eff):
     zusammen), damit man sie woanders hochladen kann. Viewer-Look eingebacken, volle
     Aufloesung, nur RGB -- exakt das, was sonst an die API ginge. Im Ordner liegen nur
     die fertigen Dateien (die einzelnen Video-Frames werden nach dem Encoden geloescht).
-      Mode "Video"       -> in1.mp4 ueber die Comp-Range (Comp-fps, frame-genau) + in2..in4.png
+      Mode "Video"       -> in1.mp4 ueber die gewaehlte Range (Comp-fps, volle Sekunden) + in2..in4.png
                             vom aktuellen Frame (in1 ist immer das Video, der Rest Standbilder)
       Mode "Still frame" -> in1..in4.png vom aktuellen Frame
     """
@@ -813,12 +956,16 @@ def _export_inputs(node, eff):
         video_idx = set(i for i in connected if i == 0)
         tmp_dir = os.path.join(folder, "_frames")
         try:
+            video_range, pad_secs = _split_range(node, _video_range(node))
             inputs = render.render_inputs(node, tmp_dir, video_indices=video_idx,
+                                          video_range=video_range,
                                           plain_names=True, still_dir=folder)
         except Exception:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
         jobs = [(i, inputs[i]) for i in sorted(inputs) if i in video_idx]
+        for _i, val in jobs:
+            val["pad_secs"] = pad_secs
         n_stills = len(inputs) - len(jobs)
         if not jobs:   # in1 nicht angeschlossen -> nur Standbilder
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -834,13 +981,19 @@ def _export_inputs(node, eff):
         _export_done(node, folder, 0, len(inputs))
 
 
+def _pad_frames(pad_secs, fps):
+    """Mindest-Bildzahl fuer den Encoder (volle Sekunden bei fps) oder None."""
+    return int(pad_secs) * int(round(fps)) if pad_secs else None
+
+
 def _export_video_worker(node, jobs, folder, tmp_dir, fps, n_stills=0):
     """Hintergrund: je Eingang PNG-Sequenz -> in<N>.mp4 (lokal); Temp-Frames werden immer geloescht."""
     try:
         done = 0
         for i, val in jobs:
             out_mp4 = os.path.join(folder, "in{n}.mp4".format(n=i + 1))
-            video.encode_local(val["seq_dir"], fps, out_mp4)
+            video.encode_local(val["seq_dir"], fps, out_mp4,
+                               pad_frames=_pad_frames(val.get("pad_secs"), fps))
             done += 1
         nuke.executeInMainThread(_export_done, args=(node, folder, done, n_stills))
     except Exception as exc:
@@ -940,29 +1093,34 @@ def generate(node):
         )
 
         _set_status(node, "rendering inputs ...")
+        # Masken-Eingaenge (input_map ... mask:true, z. B. Alpha Gen V2): Alpha -> RGB am aktuellen Frame.
+        mask_indices = set(
+            i for i in connected
+            if i < len(input_map) and input_map[i] and input_map[i].get("mask")
+        )
         # Ausgabe-Ort: Node-out_dir (fest) > output_rel (relativ zum Script, aus dem
         # Installer) > output_dir (fester Default) > automatisch aus dem Shot.
         root, in_dir, outputs_dir = _resolve_genai_dirs(node)
 
-        # Manche Modelle (Kling Omni) verlangen ein Referenz-Video passend zur
-        # gewählten Dauer (max 10s) statt der vollen Comp-Range.
+        # Video-Eingang: gewaehlte Frame-Range (Input/Global/Custom), immer volle Sekunden.
         video_range = None
         force_duration = None
         pad_secs = None
-        if _mode_get(eff, node, "ref_video_matches_duration") and node.knob("duration"):
+        fps_whole = _whole_fps()
+        if _uses_video_input(eff, node):
+            video_range = _video_range(node)
+
+        # Manche Modelle (Kling Omni) verlangen ein Referenz-Video passend zur
+        # gewählten Dauer (max 10s) statt der vollen Range.
+        if video_range and _mode_get(eff, node, "ref_video_matches_duration") and node.knob("duration"):
             try:
                 dur = int((node["duration"].value() or "5").strip())
             except (TypeError, ValueError):
                 dur = 5
-            r = nuke.root()
-            vf = int(r["first_frame"].value())
-            vfps = float(r["fps"].value()) or 24.0
-            vlast_capped = min(vf + int(round(dur * vfps)) - 1, int(r["last_frame"].value()))
-
+            vf, vend = video_range
             # Kleinste vom Modell erlaubte Dauer (statt hart 3 zu erzwingen) -- z. B.
-            # Kling Reference-Video braucht mindestens 3s. Ist die Comp/Shot-Range
-            # kuerzer als dieses Minimum, gibt es schlicht nicht genug Referenz-
-            # Material: abbrechen statt der API eine laengere duration vorzutaeuschen
+            # Kling Reference-Video braucht mindestens 3s. Ist die Range kuerzer als dieses
+            # Minimum: abbrechen statt der API eine laengere duration vorzutaeuschen
             # als das tatsaechlich hochgeladene Video hat (das liess den Job zuvor
             # mit "Task FAILED" ohne Begruendung scheitern -- die API validiert das).
             allowed = _mode_get(eff, node, "durations") or []
@@ -970,59 +1128,51 @@ def generate(node):
                 min_dur = min(int(v) for v in allowed if str(v).isdigit())
             except ValueError:
                 min_dur = 3
-            clamped = _clamp_video_range_or_abort(
-                node, model["label"], vf, vlast_capped, vfps, min_dur, None)
-            if clamped is None:
+            video_range = _clamp_video_range_or_abort(
+                node, model["label"], vf, min(vf + dur * fps_whole - 1, vend), fps_whole, min_dur, None)
+            if video_range is None:
                 return
-            video_range = clamped
-            ref_secs = (video_range[1] - video_range[0] + 1) / vfps
             # Referenz-Video und Output-Dauer müssen übereinstimmen (Kling maxDelta):
-            # ist die Comp kürzer als die gewählte Dauer, Dauer entsprechend kappen
-            # (nur nach unten -- niemals ueber die tatsächlich verfügbare Länge hoch).
-            force_duration = str(min(dur, int(round(ref_secs))))
+            # ist die Range kürzer als die gewählte Dauer, Dauer entsprechend kappen.
+            force_duration = str((video_range[1] - video_range[0] + 1) // fps_whole)
 
-        # Seedance / Gemini Omni: Referenzvideo braucht KEINE harte Kopplung an die
-        # gewaehlte Output-Dauer (anders als Kling maxDelta oben; Seedance gleicht die
-        # Dauer weiter unten ueber duration_follows_ref_video an) -- nur die
-        # eigenen Min/Max-Grenzen der jeweiligen API (z. B. Seedance 2-15s, Gemini
-        # Omni Reference max 3s). Volle Comp/Shot-Range vermessen, bei Bedarf aufs
-        # Maximum kappen; zu kurz -> abbrechen statt einen ungueltigen Call zu senden.
-        video_ref_bounds = _mode_get(eff, node, "video_ref_duration_bounds")
-        if video_ref_bounds and video_range is None:
-            r = nuke.root()
-            vf = int(r["first_frame"].value())
-            vlast_full = int(r["last_frame"].value())
-            vfps = float(r["fps"].value()) or 24.0
-            min_sec, max_sec = video_ref_bounds
-            clamped = _clamp_video_range_or_abort(
-                node, model["label"], vf, vlast_full, vfps, min_sec, max_sec)
-            if clamped is None:
+        # Min/Max-Grenzen der jeweiligen API fuer das Referenzvideo (z. B. Seedance 2-15s):
+        # bei Bedarf aufs Maximum kappen; zu kurz -> abbrechen statt einen ungueltigen
+        # Call zu senden.
+        elif video_range and _mode_get(eff, node, "video_ref_duration_bounds"):
+            min_sec, max_sec = _mode_get(eff, node, "video_ref_duration_bounds")
+            video_range = _clamp_video_range_or_abort(
+                node, model["label"], video_range[0], video_range[1], fps_whole, min_sec, max_sec)
+            if video_range is None:
                 return
-            video_range = clamped
 
         # Seedance: Output-Dauer folgt der Laenge des Referenzvideos (sonst erfindet das
-        # Modell z. B. bei 5,2s Referenz und 10s Output die zweite Haelfte dazu und
+        # Modell z. B. bei 5s Referenz und 10s Output die zweite Haelfte dazu und
         # streckt die Bewegung). Kleinste erlaubte Dauer >= Referenzlaenge waehlen (damit
-        # kein Frame verloren geht) und die Referenz per Standbild darauf auffuellen. Nur
-        # wenn die Referenz laenger als die groesste erlaubte Dauer ist, wird sie gekuerzt.
-        # Test-Schalter: "ref_pad": "off" in GenAI_keys.json sendet die Referenz ohne Auffuellen.
-        if _mode_get(eff, node, "duration_follows_ref_video") and node.knob("duration"):
-            if video_range is None:   # Modell ohne eigene Grenzen: volle Comp-Range
-                video_range = (int(nuke.root()["first_frame"].value()),
-                               int(nuke.root()["last_frame"].value()))
-            vfps_ref = float(nuke.root()["fps"].value()) or 24.0
-            ref_secs = (video_range[1] - video_range[0] + 1) / vfps_ref
+        # kein Frame verloren geht) und die Referenz darauf verlaengern. Nur wenn die
+        # Referenz laenger als die groesste erlaubte Dauer ist, wird sie gekuerzt.
+        # Test-Schalter: "ref_pad": "off" in GenAI_keys.json sendet die Referenz ohne Verlaengern.
+        if video_range and _mode_get(eff, node, "duration_follows_ref_video") and node.knob("duration"):
+            ref_secs = (video_range[1] - video_range[0] + 1) // fps_whole
             allowed = [int(v) for v in (_mode_get(eff, node, "durations") or []) if str(v).isdigit()]
             if allowed:
-                fitting = [d for d in allowed if d >= ref_secs - 0.001]
+                fitting = [d for d in allowed if d >= ref_secs]
                 chosen = min(fitting) if fitting else max(allowed)
-                if chosen < ref_secs - 0.001:
-                    video_range = (video_range[0],
-                                   min(video_range[1], video_range[0] + int(round(chosen * vfps_ref)) - 1))
                 force_duration = str(chosen)
                 pad_off = str(config.get_value("ref_pad", "on")).strip().lower() in ("off", "0", "false", "no")
-                if chosen > ref_secs + 0.001 and not pad_off:
-                    pad_secs = chosen   # Referenz wird per Standbild auf diese Laenge gehalten
+                if chosen < ref_secs or not pad_off:
+                    video_range = (video_range[0], video_range[0] + chosen * fps_whole - 1)
+
+        start_frame = video_range[0] if video_range else None
+        if video_range:
+            if mask_indices and not video_range[0] <= nuke.frame() <= video_range[1]:
+                # Die Maske gilt fuer den aktuellen Frame -- ausserhalb des Videos waere sie falsch.
+                _set_status(node, (
+                    "The mask is taken at the current frame ({f}), but that is outside the frame range "
+                    "{a}-{b}. Move the playhead into the range, then press Generate again.".format(
+                        f=nuke.frame(), a=video_range[0], b=video_range[1])))
+                return
+            video_range, pad_secs = _split_range(node, video_range)
 
         # Kling Omni: Eingänge aufs Ziel-Seitenverhältnis beschneiden (extreme
         # Aspects werden abgelehnt) — Format aus dem aspect_ratio-Knob.
@@ -1037,7 +1187,8 @@ def generate(node):
                                       video_max_pixels=_mode_get(eff, node, "video_max_pixels"),
                                       video_max_long=_mode_get(eff, node, "video_max_long"),
                                       video_max_short=_mode_get(eff, node, "video_max_short"),
-                                      input_format=input_format)
+                                      input_format=input_format,
+                                      mask_indices=mask_indices)
         if pad_secs:
             for _v in inputs.values():
                 if isinstance(_v, dict) and _v.get("seq_dir"):
@@ -1054,6 +1205,10 @@ def generate(node):
                 params[pk] = val
         if force_duration is not None:
             params["duration"] = force_duration  # an die Referenz-Video-Länge angeglichen
+        if mask_indices:
+            # Zeitpunkt der Maske (Sekunden ab Start des gesendeten Videos) fuer das Backend.
+            _vfirst = video_range[0] if video_range else _global_range()[0]
+            params["mask_time"] = max(0.0, (nuke.frame() - _vfirst) / (float(nuke.root()["fps"].value()) or 24.0))
 
         api_prompt = prompt_mod.resolve_for_api(prompt_text.strip(), video_indices=video_indices)
 
@@ -1074,7 +1229,7 @@ def generate(node):
             active["api_params"] = _mode["api_params"]
         # Magnific MCP: Tool + Modell-Slug koennen pro Mode wechseln (z. B. Kling 4 Standard
         # fuer Start/End-Frames, Omni fuer Referenzen; Video Modify: ein Mode je Modell).
-        for _k in ("mcp_tool", "mcp_slug"):
+        for _k in ("mcp_tool", "mcp_slug", "raw_depth"):
             _v = _mode_get(eff, node, _k)
             if _v:
                 active[_k] = _v
@@ -1099,6 +1254,9 @@ def generate(node):
             "prompt": prompt_text,
             "params": dict(params),
         }
+        if start_frame is not None:
+            settings["start_frame"] = start_frame    # dort liegt das Ergebnis in der Comp
+            settings["frame_range"] = [node[k].value() for k in _RANGE_KNOBS if node.knob(k)]
 
         _set_status(node, "sending to {label} ...".format(label=model["label"]))
         try:
@@ -1149,6 +1307,54 @@ def _fps_text(v):
     return ("%g" % round(float(v), 3))
 
 
+RAW_DEPTH_WAIT_SEC = 15 * 60    # so lange auf die Float-Depth (.npz) warten
+RAW_DEPTH_POLL_SEC = 10
+
+
+def _float_depth_result(node, backend, job_id, mp4_path, outputs_dir, filename):
+    """Float-Depth eines fertigen Depth-Jobs als EXR-Sequenz: (pattern, first, last) oder None,
+    wenn der Server keine liefert. Laeuft im Worker-Thread (Status ueber executeInMainThread)."""
+    deadline = time.time() + RAW_DEPTH_WAIT_SEC
+    start = time.time()
+    url = ""
+    while True:
+        try:
+            url = backend.raw_depth_url(job_id)
+        except Exception as exc:
+            nuke.tprint("raw depth lookup failed: {e}".format(e=exc))
+            url = ""
+        if url or time.time() >= deadline or job_id in getattr(backend, "_raw_dropped", ()):
+            break
+        nuke.executeInMainThread(_set_status, args=(node, "waiting for the float depth ... {s}s".format(
+            s=int(time.time() - start))))
+        time.sleep(RAW_DEPTH_POLL_SEC)
+    if not url:
+        return None
+    base = os.path.join(outputs_dir, os.path.splitext(filename)[0])
+    npz_path = base + "_depth.npz"
+    nuke.executeInMainThread(_set_status, args=(node, "downloading the float depth ..."))
+    depth_raw.download_to_file(url, npz_path)
+    last_shown = [0.0]
+
+    def progress(done, total):
+        if time.time() - last_shown[0] > 1.0 or done == total:
+            last_shown[0] = time.time()
+            nuke.executeInMainThread(_set_status, args=(node, "writing float depth frame {d} of {t} ...".format(
+                d=done, t=total)))
+
+    out_dir = base + "_depth_exr"
+    try:
+        pattern, first, last = depth_raw.npz_to_exr_sequence(npz_path, out_dir, progress=progress)
+    except Exception:
+        shutil.rmtree(out_dir, ignore_errors=True)    # halbe Sequenz nicht liegen lassen
+        raise
+    try:
+        os.remove(npz_path)       # mehrere GB Rohdaten nach der Umwandlung nicht behalten
+    except OSError:
+        pass
+    return pattern, first, last
+
+
 def _worker(node, model, prompt_text, inputs, params, outputs_dir, settings=None, comp_fps=None):
     """Hintergrund: (Guide-Videos hochladen) -> submit -> poll -> download."""
     try:
@@ -1181,7 +1387,7 @@ def _worker(node, model, prompt_text, inputs, params, outputs_dir, settings=None
                 pad_secs = val.get("pad_secs")
                 if pad_secs:
                     status = "uploading guide video (last frame held to {n} frames) ...".format(
-                        n=int(round(pad_secs * guide_fps)))
+                        n=_pad_frames(pad_secs, guide_fps))
                 nuke.executeInMainThread(_set_status, args=(node, status))
                 if model.get("backend") in (config.MCP_BACKEND, "ltx"):
                     # MCP/LTX: lokal zu mp4 encoden; das Backend laedt es selbst hoch
@@ -1189,12 +1395,12 @@ def _worker(node, model, prompt_text, inputs, params, outputs_dir, settings=None
                     inputs[idx] = video.encode_local(
                         val["seq_dir"], guide_fps, val["seq_dir"].rstrip("/\\") + ".mp4",
                         src_fps=src_fps,
-                        pad_frames=(int(round(pad_secs * guide_fps)) if pad_secs else None),
+                        pad_frames=_pad_frames(pad_secs, guide_fps),
                     )
                     continue
                 inputs[idx] = video.encode_and_upload(
                     val["seq_dir"], val["first"], val["last"], guide_fps, src_fps=src_fps,
-                    pad_frames=(int(round(pad_secs * guide_fps)) if pad_secs else None),
+                    pad_frames=_pad_frames(pad_secs, guide_fps),
                 )
 
         backend = get_backend(model["backend"])
@@ -1241,6 +1447,26 @@ def _worker(node, model, prompt_text, inputs, params, outputs_dir, settings=None
                         nuke.tprint("extra download failed ({l}): {e}".format(l=_label, e=_exc))
                 if saved:
                     extra_note = "also saved: " + ", ".join(saved)
+                float_note = None
+                if is_video and model.get("raw_depth"):
+                    # Float-Depth: .npz holen und als EXR-Sequenz schreiben; klappt das nicht,
+                    # bleibt es beim (schon geladenen) 8-Bit-Video darunter.
+                    try:
+                        done = _float_depth_result(node, backend, job_id, path, outputs_dir, filename)
+                    except Exception as _exc:
+                        done = None
+                        float_note = "float depth failed ({e}) -- 8-bit depth video loaded".format(e=_exc)
+                        nuke.tprint(traceback.format_exc())
+                    if done:
+                        pattern, first, last = done
+                        note = "float depth, EXR (R=G=B)"
+                        if extra_note:
+                            note += "; " + extra_note
+                        nuke.executeInMainThread(_on_done, args=(node, pattern, True, first, last, model.get("label"), settings, note, True))
+                        return
+                    if float_note is None:
+                        float_note = "float depth not available -- 8-bit depth video loaded"
+                    extra_note = (extra_note + "; " if extra_note else "") + float_note
                 if is_video:
                     # Nukes Reader indiziert fal-mp4s falsch -> in PNG-Sequenz wandeln.
                     nuke.executeInMainThread(_set_status, args=(node, "transcoding video ..."))
@@ -1255,9 +1481,9 @@ def _worker(node, model, prompt_text, inputs, params, outputs_dir, settings=None
                             a=_fps_text(native_fps), b=_fps_text(_fps))
                     if extra_note:
                         note = (note + "; " if note else "") + extra_note
-                    nuke.executeInMainThread(_on_done, args=(node, pattern, True, first, last, model.get("label"), settings, note))
+                    nuke.executeInMainThread(_on_done, args=(node, pattern, True, first, last, model.get("label"), settings, note, bool(model.get("raw_result"))))
                 else:
-                    nuke.executeInMainThread(_on_done, args=(node, path, False, None, None, model.get("label"), settings))
+                    nuke.executeInMainThread(_on_done, args=(node, path, False, None, None, model.get("label"), settings, None, bool(model.get("raw_result"))))
                 return
             if st.status == ERROR:
                 nuke.executeInMainThread(_set_status, args=(node, "Error: {e}".format(e=st.error)))
@@ -1289,9 +1515,9 @@ def _gen_status(prefix, entry):
     return prefix + ("  ·  " + m if m else "")
 
 
-def _on_done(node, path, is_video=False, first=None, last=None, model_label=None, settings=None, note=None):
+def _on_done(node, path, is_video=False, first=None, last=None, model_label=None, settings=None, note=None, raw=False):
     """Main-Thread: neue Generierung in die History aufnehmen und anzeigen."""
-    entry = _history_add(node, path, bool(is_video), first, last, model_label, settings)
+    entry = _history_add(node, path, bool(is_video), first, last, model_label, settings, raw=raw)
     _show_generation(node, entry)
     try:
         if node.knob("last_output"):
@@ -1316,21 +1542,46 @@ def _show_generation(node, entry):
 
     node.begin()
     try:
-        for old in (result_name, ocio_name, reformat_name):
+        for old in (result_name, ocio_name, reformat_name, node.name() + "_premult"):
             existing = nuke.toNode(old)
             if existing is not None:
                 nuke.delete(existing)
-        read = _make_result_read(result_name, posix, is_video, entry.get("first"), entry.get("last"))
-        tail = render.make_ocio_display(read, invert=True)
-        tail.setName(ocio_name)
+        read = _make_result_read(result_name, posix, is_video, entry.get("first"), entry.get("last"),
+                                 start=_entry_start(entry))
+        if _entry_is_raw(entry):
+            # Depth/Alpha-Matte/Float-EXR sind Messwerte, kein Bild: Raw laden, keine
+            # Display-Rueckrechnung (OCIODisplay invert).
+            tail = read
+        else:
+            tail = render.make_ocio_display(read, invert=True)
+            tail.setName(ocio_name)
+            if not is_video:
+                # Transparente Ergebnisse (z. B. Nano Banana 3 RGBA) sind straight alpha:
+                # erst Farbe umrechnen, dann premultiplizieren. Bei Alpha=1 (auto_alpha) neutral.
+                tail = _add_premult(tail, node.name() + "_premult")
         for out in nuke.allNodes("Output"):
             out.setInput(0, tail)
     finally:
         node.end()
 
 
-def _make_result_read(name, posix, is_video, first, last):
-    """Read anlegen (Raw-Colorspace, Video: Range + an Comp-Anfang; Bild: hold)."""
+def _add_premult(src, name):
+    """Premult hinter src haengen (straight alpha -> premultiplied) und zurueckgeben."""
+    pm = nuke.nodes.Premult(inputs=[src])
+    try:
+        pm.setName(name)
+    except Exception:
+        pass
+    return pm
+
+
+def _entry_start(entry):
+    """Comp-Frame, an dem das Eingangs-Video dieser Generierung begann (None = Comp-Anfang)."""
+    return (entry.get("settings") or {}).get("start_frame")
+
+
+def _make_result_read(name, posix, is_video, first, last, start=None):
+    """Read anlegen (Raw-Colorspace, Video: Range + an 'start' bzw. Comp-Anfang; Bild: hold)."""
     read = nuke.nodes.Read()
     read.setName(name)
     read["file"].setValue(posix)
@@ -1349,7 +1600,7 @@ def _make_result_read(name, posix, is_video, first, last):
                 read["last"].setValue(int(last))
         except Exception:
             pass
-        _offset_to_comp(read)
+        _offset_to_comp(read, start)
     else:
         _hold_over_range(read)
     try:
@@ -1415,13 +1666,25 @@ def _current_index(node, hist):
         return len(hist) - 1
 
 
-def _history_add(node, path, is_video, first, last, model_label=None, settings=None):
+def _entry_is_raw(entry):
+    """Soll dieses Ergebnis als Raw-Messwert (ohne OCIO-Display-Rueckrechnung) geladen werden?
+    Depth, Alpha-Matte und Float-EXR: ja. Aeltere History-Eintraege ohne Flag werden ueber das
+    Modell-Label (Manifest: raw_result) erkannt."""
+    if entry.get("raw") or str(entry.get("path", "")).lower().endswith(".exr"):
+        return True
+    m = _model_by_label(entry.get("model")) if entry.get("model") else None
+    return bool(m and m.get("raw_result"))
+
+
+def _history_add(node, path, is_video, first, last, model_label=None, settings=None, raw=False):
     hist = _history_load(node)
     num = (hist[-1].get("num", len(hist)) + 1) if hist else 1
     label = "#{n}  {t}".format(n=num, t=datetime.datetime.now().strftime("%H:%M:%S"))
     entry = {"path": path.replace("\\", "/"), "is_video": bool(is_video),
              "first": first, "last": last, "num": num, "label": label,
              "model": model_label, "settings": settings}
+    if raw:
+        entry["raw"] = True
     hist.append(entry)
     hist = hist[-MAX_HISTORY:]
     _history_save(node, hist)
@@ -1471,16 +1734,25 @@ def extract(node):
     # die Nodes INNERHALB der Group (unsichtbar im Comp).
     with nuke.root():
         read = _make_result_read(read_name, entry["path"].replace("\\", "/"),
-                                 entry.get("is_video"), entry.get("first"), entry.get("last"))
-        ocd = render.make_ocio_display(read, invert=True)
-        ocd.setName(read_name + "_toACES")
+                                 entry.get("is_video"), entry.get("first"), entry.get("last"),
+                                 start=_entry_start(entry))
+        ocd = None
+        pm = None
+        if not _entry_is_raw(entry):      # Depth/Matte/Float: Messwerte, keine Display-Rueckrechnung
+            ocd = render.make_ocio_display(read, invert=True)
+            ocd.setName(read_name + "_toACES")
+            if not entry.get("is_video"):
+                pm = _add_premult(ocd, read_name + "_premult")
         try:
             read["tile_color"].setValue(0x228822ff)  # grün, damit gut sichtbar
             read.setXYpos(nx + 200, ny + 120)
             # Ein Read mit Postage-Stamp ist ~92 px hoch -> der OCIODisplay muss darunter
             # statt im Read haengen (feste 70 px Abstand ueberlappten ihn).
             read_h = int(read.screenHeight() or 0) or 92
-            ocd.setXYpos(nx + 200, ny + 120 + read_h + 25)
+            if ocd is not None:
+                ocd.setXYpos(nx + 200, ny + 120 + read_h + 25)
+                if pm is not None:
+                    pm.setXYpos(nx + 200, ny + 120 + read_h + 25 + 40)
         except Exception:
             pass
     _set_status(node, "extracted {lbl} -> {name}".format(lbl=entry["label"], name=read.fullName()))
@@ -1507,6 +1779,8 @@ def _set_enum(node, knob_name, value):
                 if raw.strip() == target:
                     knob.setValue(raw)
                     return
+            if knob_name in ("aspect_ratio", "resolution", "duration", "quality"):
+                return      # Wert gibt es im Modell nicht mehr (z. B. 720p bei Kling 4.5): Default behalten
         knob.setValue(value)
     except Exception:
         pass
@@ -1572,7 +1846,10 @@ def restore_settings(node):
 
     # Gespeicherten Mode wählen und dessen Parameter-Optionslisten aufbauen.
     if settings.get("mode") and node.knob("mode"):
-        _set_enum(node, "mode", settings["mode"])
+        _set_enum(node, "mode", _current_mode_label(eff, settings["mode"]))
+    for k, val in zip(_RANGE_KNOBS, settings.get("frame_range") or []):
+        if node.knob(k) is not None:
+            node[k].setValue(val)
     _apply_mode_params(node, eff)
 
     # Gespeicherte Parameterwerte über die Mode-Defaults legen.
@@ -1623,13 +1900,14 @@ def _hold_over_range(read):
             pass
 
 
-def _offset_to_comp(read):
+def _offset_to_comp(read, start=None):
     """
-    Video so verschieben, dass sein erstes Bild am Comp-Anfang liegt — sonst läge
+    Video so verschieben, dass sein erstes Bild auf 'start' (erster gerenderter Frame des
+    Eingangs-Videos) bzw. ohne Angabe am Comp-Anfang liegt — sonst läge
     es (Range 1..N) außerhalb der Comp-Range und der Viewer zeigt schwarz.
     """
     try:
-        first = int(nuke.root()["first_frame"].value())
+        first = int(start) if start is not None else _global_range()[0]
         read["frame_mode"].setValue("start at")
         read["frame"].setValue(str(first))
     except Exception:
@@ -1682,6 +1960,8 @@ def _on_knob_changed():
             # ohne den Mode selbst zurückzusetzen.
             model = _node_model(node)
             _apply_mode_params(node, _effective_model(model, node))
+        elif kn in _RANGE_KNOBS:
+            _frame_range_changed(node, _effective_model(_node_model(node), node))
         elif kn in ("resolution", "duration") and node.knob("cost_est"):
             model = _node_model(node)
             _update_cost(node, _effective_model(model, node))
@@ -1696,11 +1976,12 @@ def _on_knob_changed():
 
 
 # Reihenfolge der UI-Knobs einer GenAI-Node (fuer die Migration alter Nodes ohne Interface-Knob)
-_UI_KNOB_NAMES = ["ai_tab", "model", "interface", "legal", "mode", "mode_hint", "div_prompt", "prompt", "aspect_ratio",
-                  "resolution", "duration", "quality", "cost_est", "out_dir", "div_go", "provider", "generate",
+_UI_KNOB_NAMES = ["ai_tab", "model", "interface", "legal", "mode", "mode_hint", "frame_range",
+                  "range_first", "range_last", "div_prompt", "prompt", "aspect_ratio",
+                  "resolution", "duration", "quality", "cost_est", "out_dir", "div_go", "provider", "setup", "generate",
                   "status", "last_output", "div_hist", "gen_select", "gen_prev", "gen_next", "extract",
                   "restore_settings", "history", "extract_count"]
-_STATE_KNOBS = ["mode", "prompt", "aspect_ratio", "resolution", "duration", "quality", "out_dir",
+_STATE_KNOBS = _RANGE_KNOBS + ["mode", "prompt", "aspect_ratio", "resolution", "duration", "quality", "out_dir",
                 "status", "last_output", "history", "extract_count"]
 
 
@@ -1709,9 +1990,18 @@ def _needs_migration(node):
     if node.knob("model") is None or node.knob("generate") is None:
         return False
     ik = node.knob("interface")
-    if ik is None:
+    # ohne Interface-Dropdown, Setup-Button bzw. Frame-Range-Dropdown
+    if ik is None or node.knob("setup") is None or node.knob("frame_range") is None:
         return True
     try:
+        rk = node.knob("resolution")
+        if rk is not None and rk.getFlag(nuke.STARTLINE):   # Resolution gehoert in die Zeile von Aspect Ratio
+            return True
+        cur = node["model"].value()
+        iface = _node_interface(node)
+        m = _find_model(cur, iface)
+        if m is not None and _interface_of(m) not in (None, iface):   # Modell gibt es nur noch im anderen Interface
+            return True
         if (ik.label() or "").strip():            # altes Layout: Dropdown mit Label "Interface"
             return True
         if ik.getFlag(nuke.STARTLINE):            # neues Layout: Interface in der Zeile von Model
@@ -1745,7 +2035,8 @@ def _migrate_node(node):
         hist, hist_index = [], 0
     old_iface = (state.get("interface") or "").strip()
     model = _find_model(state.get("model"), old_iface if old_iface in INTERFACES else None) or load_models()[0]
-    iface = old_iface if old_iface in INTERFACES else (_interface_of(model) or "API")
+    # Das Modell bestimmt das Interface (ein frueher API-Modell kann nur noch in MCP existieren).
+    iface = _interface_of(model) or (old_iface if old_iface in INTERFACES else "API")
     model = _model_by_label(model["label"], iface)
     prov_raw = None
     prov_disp = (state.get("provider") or "").strip()
@@ -1763,10 +2054,13 @@ def _migrate_node(node):
                 node.removeKnob(kn)
         labels = _model_labels(iface)
         _add_ui_knobs(node, labels, iface, add_tab=node.knob("ai_tab") is None)
+        for k in _RANGE_KNOBS:
+            if state.get(k) is not None:
+                node[k].setValue(state[k])
         node["model"].setValue(model["label"] if model["label"] in labels else labels[0])
         eff = _apply_model(node, model, prefer_provider=prov_raw)
         if state.get("mode") and node.knob("mode"):
-            _set_enum(node, "mode", state["mode"])
+            _set_enum(node, "mode", _current_mode_label(eff, state["mode"]))
         _apply_mode_params(node, eff)
         for k in ("aspect_ratio", "resolution", "duration", "quality"):
             if state.get(k) is not None:
@@ -1821,6 +2115,15 @@ def refresh_all_nodes():
                     n["model"].setValue(cur if cur in labels else labels[0])
                     if n["model"].value() != (_find_model(shown, iface) or {}).get("label", shown):
                         _apply_model(n, _model_by_label(n["model"].value(), iface))   # anderes Modell: Mode/Parameter neu
+                    elif n["model"].value() != shown:
+                        # Nachfolger-Modell (z. B. Kling 4.0 -> 4.5): Mode behalten, Optionslisten neu
+                        # aufbauen und die bisherigen Werte uebernehmen, soweit es sie noch gibt.
+                        kept = {k: n[k].value() for k in ("aspect_ratio", "resolution", "duration", "quality")
+                                if n.knob(k) is not None}
+                        _apply_effective(n, _model_by_label(n["model"].value(), iface), keep_mode=True)
+                        for k, val in kept.items():
+                            _set_enum(n, k, val)
+                        _update_cost(n, _effective_model(_node_model(n), n))
                 finally:
                     _SUPPRESS_CB["all"] = False
         except Exception:
